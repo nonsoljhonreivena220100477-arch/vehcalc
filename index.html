@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#0d0f12">
+  <title>Vehicle Rental Cost &amp; Route Analysis</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&display=swap">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="assets/css/style.css">
+</head>
+<body>
+  <a class="skip" href="#view">Skip to content</a>
+
+  <div class="shell">
+    <aside class="rail">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M5 19a2 2 0 1 0 0-.01M19 5a2 2 0 1 0 0-.01M7 19h7a4 4 0 0 0 0-8h-4a4 4 0 0 1 0-8h7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+        <div class="brand-text">Rental Cost<span>&amp; Route Analysis</span></div>
+      </div>
+
+      <nav id="nav" aria-label="Main">
+        <button data-view="dashboard" class="active">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13h6V4H4zM14 20h6V4h-6zM4 20h6v-4H4z"/></svg>
+          <span>Dashboard</span>
+        </button>
+        <button data-view="planner">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4 3 6v14l6-2 6 2 6-2V4l-6 2zM9 4v14M15 6v14"/></svg>
+          <span>Trip Planner</span>
+        </button>
+        <button data-view="vehicles">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 16v-4l2-5h14l2 5v4M3 16h18M3 16v2h3v-2M18 16v2h3v-2M6 12h12"/></svg>
+          <span>Vehicles</span>
+        </button>
+        <button data-view="fares">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM3 10h18M3 15h18M9 5v14M15 5v14"/></svg>
+          <span>Fare Matrix</span>
+        </button>
+        <button data-view="settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19 12l2-1-2-4-2 .6-1.5-1L15 4H9l-.5 2.6-1.5 1L5 7l-2 4 2 1v1l-2 1 2 4 2-.6 1.5 1L9 20h6l.5-2.6 1.5-1 2 .6 2-4-2-1z"/></svg>
+          <span>Settings &amp; Backup</span>
+        </button>
+      </nav>
+
+      <div class="rail-foot">Fares, tolls and routes,<br>priced in one place.</div>
+    </aside>
+
+    <div class="stage">
+      <header class="head">
+        <div>
+          <h1 id="page-title">Dashboard</h1>
+          <p id="page-sub">Your rental costs and routes at a glance</p>
+        </div>
+        <time class="head-date" id="today"></time>
+      </header>
+      <main id="view" class="container" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script type="module" src="assets/js/app.js"></script>
+  <script>
+    /* Keeps the page header in step with the active nav item. Does not touch app.js. */
+    (function () {
+      var meta = {
+        dashboard: ["Dashboard", "Your rental costs and routes at a glance"],
+        planner:   ["Trip Planner", "Build a route and see the full price"],
+        vehicles:  ["Vehicles", "Manage your fleet and rate multipliers"],
+        fares:     ["Fare Matrix", "Set fares, charges and destination rules"],
+        settings:  ["Settings & Backup", "Export, restore and tune the app"]
+      };
+      var nav = document.getElementById("nav"), t = document.getElementById("page-title"), s = document.getElementById("page-sub");
+      function sync() {
+        var a = nav.querySelector("button.active"), m = a && meta[a.dataset.view];
+        if (m) { t.textContent = m[0]; s.textContent = m[1]; document.title = m[0] + " · Rental Cost & Route Analysis"; }
+      }
+      new MutationObserver(sync).observe(nav, { attributes: true, subtree: true, attributeFilter: ["class"] });
+      nav.addEventListener("click", function () { setTimeout(sync, 0); });
+      document.getElementById("today").textContent = new Date().toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" });
+      sync();
+    })();
+  </script>
+</body>
+</html>
