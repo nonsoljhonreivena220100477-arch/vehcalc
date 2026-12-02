@@ -329,8 +329,8 @@ function planner() {
     <details style="margin-top:8px"><summary>Detection report (send this if toll is not detected)</summary><pre id="tollReport" style="white-space:pre-wrap;font-size:12px;user-select:all"></pre></details></div></div>
   <div><div class="card"><div id="map"></div><p class="note">Map data © OpenStreetMap contributors. Route duration is an estimate, not live traffic.</p></div>
     <div class="card"><h3>3. Live tracking (GPS)</h3>
-      <div class="row"><button class="btn" id="trkStart">Start tracking</button><button class="btn danger" id="trkStop" disabled>Stop &amp; compare</button><button class="btn sec" id="trkFollow" disabled>Following ✓</button><button class="btn sec" id="trkGpx" disabled>Download GPX</button><button class="btn sec" id="trkSim">Simulate drive</button></div>
-      <div id="trkLive" class="note">Select a route first, then start tracking on the phone inside the vehicle (needs HTTPS, keep the screen on).</div>
+      <div class="row"><button class="btn" id="trkStart">▶ Start trip</button><button class="btn sec" id="trkSim">Simulate drive</button><button class="btn sec" id="trkGpx" disabled>Download GPX</button></div>
+      <div id="trkLive" class="note">Pick a route, then press Start trip. A full-screen map opens with your route and live GPS position (phone, HTTPS, keep the screen on).</div>
       <div id="trkResult"></div></div>
   </div></div>
   <div id="errs" class="warnbox" hidden></div>
@@ -360,11 +360,9 @@ function planner() {
     if (b.id === 'getRoutes') await fetchRoutes();
     if (b.id === 'calc') calculate();
     if (b.id === 'saveTrip') saveTrip();
-    if (b.id === 'trkStart') await startTrack();
-    if (b.id === 'trkStop') await stopTrack();
-    if (b.id === 'trkGpx') downloadGpx();
-    if (b.id === 'trkFollow') setFollow(true);
+    if (b.id === 'trkStart') await startTrack(false);
     if (b.id === 'trkSim') await startTrack(true);
+    if (b.id === 'trkGpx') downloadGpx();
     if (b.id === 'addTollSeg') { P.tollSegs.push({ way: 'slex', a: '', b: '' }); renderTollSegs(); }
     if (b.dataset.rmseg !== undefined) { P.tollSegs.splice(+b.dataset.rmseg, 1); renderTollSegs(); updateToll(); }
     if (b.dataset.pick !== undefined) pickRoute(+b.dataset.pick);
@@ -635,64 +633,103 @@ function settings() {
   };
 }
 
-/* ---------- Live tracking (GPS) vs planned route ---------- */
-let TRK = null, trkLine = null, trkDot = null, trkAcc = null, trkFollow = true;
-const trkArrow = (deg, off) => { const c = off ? '#d12' : '#1a73e8'; return `<div style="width:34px;height:34px;transform:rotate(${deg || 0}deg);transition:transform .3s"><svg viewBox="0 0 34 34" width="34" height="34"><circle cx="17" cy="17" r="15" fill="${c}" fill-opacity=".18"/><path d="M17 4 L26 27 L17 22 L8 27 Z" fill="${c}" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg></div>`; };
-function stopTrackSilently() { if (TRK) { try { TRK.stop(); } catch { } TRK = null; } trkLine = trkDot = trkAcc = null; trkFollow = true; }
-function trkButtons(running) {
-  const set = (id, d) => { const el = $('#' + id); if (el) el.disabled = d; };
-  set('trkStart', running); set('trkSim', running); set('trkStop', !running); set('trkFollow', !running); set('trkGpx', !running);
-}
-function setFollow(on) {
-  trkFollow = on;
-  const b = $('#trkFollow'); if (b) b.textContent = on ? 'Following ✓' : 'Recenter';
+/* ---------- Live trip navigation (full-screen map, GPS vs planned route) ---------- */
+let TRK = null, NAV = null;
+const NAV_PLAN = '#7aa7e8', NAV_DONE = '#0a4fc2', NAV_OFF = '#d93025';
+const navArrow = (deg, off) => { const c = off ? NAV_OFF : '#1a73e8'; return `<div style="width:40px;height:40px;transform:rotate(${deg || 0}deg);transition:transform .3s"><svg viewBox="0 0 34 34" width="40" height="40"><circle cx="17" cy="17" r="15" fill="${c}" fill-opacity=".2"/><path d="M17 4 L26 27 L17 22 L8 27 Z" fill="${c}" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg></div>`; };
+function closeNav() { if (NAV) { try { NAV.map.remove(); } catch { } NAV.el.remove(); NAV = null; } }
+function stopTrackSilently() { if (TRK) { try { TRK.stop(); } catch { } TRK = null; } closeNav(); }
+function setNavFollow(on) {
+  if (!NAV) return;
+  NAV.follow = on; $('#navRecenter').style.display = on ? 'none' : 'inline-block';
   const last = TRK && TRK.fixes[TRK.fixes.length - 1];
-  if (on && last && map) map.setView([last.lat, last.lng], Math.max(map.getZoom(), 16), { animate: true });
+  if (on && last) NAV.map.setView([last.lat, last.lng], Math.max(NAV.map.getZoom(), 16), { animate: true });
+}
+function openNav(r, sim) {
+  closeNav();
+  const el = document.createElement('div');
+  el.id = 'navOv'; el.style.cssText = 'position:fixed;inset:0;z-index:9999;background:#111;display:flex;flex-direction:column;font-family:inherit';
+  el.innerHTML = `
+    <div style="background:#1a73e8;color:#fff;padding:calc(10px + env(safe-area-inset-top,0px)) 14px 10px;display:flex;justify-content:space-between;align-items:center;gap:10px">
+      <div style="min-width:0"><div style="font-size:12px;opacity:.85">${sim ? 'Simulated trip' : 'Trip in progress'}</div><b style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc($('#destination').value || 'Destination')}</b></div>
+      <button id="navClose" aria-label="End trip" style="background:rgba(255,255,255,.2);color:#fff;border:0;border-radius:8px;font-size:20px;padding:4px 12px;cursor:pointer">✕</button></div>
+    <div id="navMap" style="flex:1;min-height:0"></div>
+    <button id="navRecenter" style="display:none;position:absolute;right:14px;bottom:170px;z-index:10001;background:#fff;color:#1a73e8;border:0;border-radius:24px;padding:10px 16px;font-weight:600;box-shadow:0 2px 8px rgba(0,0,0,.35);cursor:pointer">⌖ Recenter</button>
+    <div style="background:#fff;color:#111;padding:12px 16px calc(12px + env(safe-area-inset-bottom,0px));box-shadow:0 -2px 10px rgba(0,0,0,.3)">
+      <div id="navStats" style="display:flex;gap:22px;flex-wrap:wrap;align-items:flex-end"><span>Acquiring GPS signal…</span></div>
+      <div id="navStatus" style="margin-top:6px;font-size:13px;color:#555"></div>
+      <div style="display:flex;gap:10px;margin-top:10px"><button id="navStop" style="flex:1;background:#d93025;color:#fff;border:0;border-radius:10px;padding:12px;font-size:16px;font-weight:600;cursor:pointer">End trip &amp; compare</button></div>
+    </div>`;
+  document.body.appendChild(el);
+  const m = L.map(el.querySelector('#navMap'), { zoomControl: false });
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(m);
+  L.polyline(r.geometry, { color: '#fff', weight: 12, opacity: 0.9 }).addTo(m);                 // planned route: white casing + blue line
+  const plan = L.polyline(r.geometry, { color: NAV_PLAN, weight: 8, opacity: 1 }).addTo(m);
+  const a = r.geometry[0], b = r.geometry[r.geometry.length - 1];
+  L.circleMarker(a, { radius: 8, color: '#fff', weight: 3, fillColor: '#188038', fillOpacity: 1 }).addTo(m).bindTooltip('Start');
+  L.circleMarker(b, { radius: 9, color: '#fff', weight: 3, fillColor: '#d93025', fillOpacity: 1 }).addTo(m).bindTooltip('Destination');
+  m.fitBounds(plan.getBounds(), { padding: [40, 40] });
+  NAV = { el, map: m, follow: true, first: true, line: null, dot: null, acc: null, sim };
+  m.on('dragstart', () => setNavFollow(false));
+  el.addEventListener('click', e => {
+    const id = e.target.closest('button')?.id;
+    if (id === 'navRecenter') setNavFollow(true);
+    if (id === 'navStop') finishTrip();
+    if (id === 'navClose' && confirm('End this trip and compare with the plan?')) finishTrip();
+  });
+  setTimeout(() => m.invalidateSize(), 50);
+}
+
+function navUpdate(s) {
+  if (!NAV || !TRK) return;
+  if (s.error) { $('#navStatus').textContent = s.error; return; }
+  if (s.done) return finishTrip();                          // simulation reached the destination
+  const m = NAV.map, ll = [s.last.lat, s.last.lng], off = s.offRoute;
+  const icon = L.divIcon({ className: '', html: navArrow(s.heading, off), iconSize: [40, 40], iconAnchor: [20, 20] });
+  if (NAV.dot) { NAV.dot.setLatLng(ll); NAV.dot.setIcon(icon); } else NAV.dot = L.marker(ll, { icon, zIndexOffset: 1000 }).addTo(m);
+  if (NAV.acc) { NAV.acc.setLatLng(ll); NAV.acc.setRadius(s.acc || 0); } else NAV.acc = L.circle(ll, { radius: s.acc || 0, color: '#1a73e8', weight: 1, fillOpacity: 0.1, interactive: false }).addTo(m);
+  NAV.line ? NAV.line.setLatLngs(TRK.path()) : (NAV.line = L.polyline(TRK.path(), { color: NAV_DONE, weight: 5, opacity: 0.95 }).addTo(m));
+  if (NAV.follow) m.setView(ll, NAV.first ? 17 : Math.max(m.getZoom(), 16), { animate: !NAV.first });
+  NAV.first = false;
+  if (off && !TRK.wasOff && navigator.vibrate) navigator.vibrate([300, 100, 300]);
+  TRK.wasOff = off;
+  const arrived = s.remainingKm < 0.1 && s.progressPct > 90;
+  $('#navStats').innerHTML = `<div><b style="font-size:34px">${Math.round(s.speedKmh || 0)}</b> <small>km/h</small></div>
+    <div><b style="font-size:20px">${num(s.remainingKm, 1)} km</b><br><small>${s.etaMin != null ? 'ETA ' + hm(s.etaMin) : 'to go'}</small></div>
+    <div><b style="font-size:20px">${num(s.actualKm, 1)} km</b><br><small>driven</small></div>`;
+  $('#navStatus').innerHTML = arrived ? '<b style="color:#188038">You have arrived.</b> Press End trip to compare.'
+    : off ? `<b style="color:${NAV_OFF}">Off route</b> · ${Math.round(s.devM)} m from the planned route`
+    : `On route · GPS ±${Math.round(s.acc || 0)} m`;
 }
 
 async function startTrack(sim = false) {
   const r = P.routes[P.sel];
-  if (!r) return toast('Select a route first. That route is the plan to compare against.', true);
+  if (!r) return toast('Get route alternatives and select one first. That route is the plan to compare against.', true);
   stopTrackSilently();
-  TRK = new Tracker({ geometry: r.geometry, distanceKm: r.distanceKm, durationMin: r.durationMin }, s => {
-    if (s.error) { $('#trkLive').textContent = s.error; return; }
-    if (s.done) return stopTrack();                         // simulation reached the destination
-    if (!map || !TRK) return;
-    const ll = [s.last.lat, s.last.lng];
-    const icon = L.divIcon({ className: '', html: trkArrow(s.heading, s.offRoute), iconSize: [34, 34], iconAnchor: [17, 17] });
-    if (trkDot) { trkDot.setLatLng(ll); trkDot.setIcon(icon); } else trkDot = L.marker(ll, { icon, zIndexOffset: 1000 }).addTo(map);
-    if (trkAcc) { trkAcc.setLatLng(ll); trkAcc.setRadius(s.acc || 0); } else trkAcc = L.circle(ll, { radius: s.acc || 0, color: '#1a73e8', weight: 1, fillOpacity: 0.1, interactive: false }).addTo(map);
-    trkLine ? trkLine.setLatLngs(TRK.path()) : (trkLine = L.polyline(TRK.path(), { color: '#1a73e8', weight: 5, opacity: 0.9 }).addTo(map));
-    if (trkFollow) map.setView(ll, Math.max(map.getZoom(), 16), { animate: true });
-    if (s.offRoute && !TRK.wasOff && navigator.vibrate) navigator.vibrate([300, 100, 300]);
-    TRK.wasOff = s.offRoute;
-    $('#trkLive').innerHTML = `<div style="display:flex;gap:18px;flex-wrap:wrap;align-items:flex-end">
-      <div><b style="font-size:30px">${Math.round(s.speedKmh || 0)}</b> <small>km/h</small></div>
-      <div><b>${num(s.remainingKm, 1)} km</b><br><small>to go${s.etaMin != null ? ' · ETA ' + hm(s.etaMin) : ''}</small></div>
-      <div><b>${num(s.actualKm, 2)} km</b><br><small>driven · ${Math.round(s.progressPct)}% of plan</small></div></div>
-      <div style="margin-top:6px">${s.offRoute ? '<span class="badge b-bad">OFF ROUTE</span>' : '<span class="badge b-ok">On route</span>'} ${Math.round(s.devM)} m from planned line · GPS ±${Math.round(s.acc || 0)} m${sim ? ' · <span class="badge b-info">simulation</span>' : ''}</div>`;
-  });
-  TRK.route = r; TRK.wasOff = false;                        // remember which route this track is compared with
-  if (!map._trkDrag) { map._trkDrag = true; map.on('dragstart', () => { if (TRK && trkFollow) setFollow(false); }); }
-  setFollow(true);
-  try {
-    if (sim) TRK.simulate(60); else await TRK.start();
-    trkButtons(true); $('#trkLive').textContent = sim ? 'Simulating a drive along the selected route…' : 'Waiting for GPS signal…'; $('#trkResult').innerHTML = '';
-  } catch (e) { toast(e.message, true); TRK = null; }
+  TRK = new Tracker({ geometry: r.geometry, distanceKm: r.distanceKm, durationMin: r.durationMin }, navUpdate);
+  TRK.route = r; TRK.wasOff = false;
+  openNav(r, sim);
+  try { sim ? TRK.simulate(60) : await TRK.start(); }
+  catch (e) { toast(e.message, true); stopTrackSilently(); return; }
+  const g = $('#trkGpx'); if (g) g.disabled = false;
+  const res = $('#trkResult'); if (res) res.innerHTML = '';
 }
 
 function downloadGpx() {
-  if (!TRK) return;
+  if (!TRK) return toast('Start a trip first.', true);
   const url = URL.createObjectURL(new Blob([TRK.toGPX(`${$('#origin').value} to ${$('#destination').value}`)], { type: 'application/gpx+xml' }));
   const a = Object.assign(document.createElement('a'), { href: url, download: `actual-trip-${new Date().toISOString().slice(0, 10)}.gpx` });
   document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
 }
 
-async function stopTrack() {
+async function finishTrip() {
   if (!TRK) return;
   const s = TRK.stop(), r = TRK.route, path = TRK.path();
-  trkButtons(false); $('#trkGpx').disabled = false;          // GPX stays downloadable after stopping
-  if (s.fixes < 2) { $('#trkResult').innerHTML = '<div class="warnbox">Not enough GPS points were recorded.</div>'; return; }
+  closeNav();                                                 // keep TRK so the GPX can still be downloaded
+  const res = $('#trkResult'); if (!res) return;
+  res.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  if (s.fixes < 2) { res.innerHTML = '<div class="warnbox">Not enough GPS points were recorded.</div>'; return; }
+  res.innerHTML = '<p class="note">Comparing with the plan…</p>';
   const cm = tollClassMult(), legs = mult(), pt = tollOneWay(r.tollSegs, r.tollSupported);
   s.plannedToll = pt.known ? round2(pt.sum * cm * legs) : null;
   let tollNote = '';
@@ -704,7 +741,8 @@ async function stopTrack() {
   } catch (e) { s.actualToll = null; tollNote = `Actual toll not computed: ${esc(e.message)}`; }
   if (last) { last.actual = s; const saved = last.savedId && state.trips.find(x => x.id === last.savedId); if (saved) { saved.actual = structuredClone(s); persist(); } }
   const row = (l, p, a, d) => `<tr><td>${l}</td><td>${p}</td><td>${a}</td><td>${d}</td></tr>`, sg = v => (v > 0 ? '+' : '') + v, at = s.actualToll;
-  $('#trkResult').innerHTML = `<div class="table-wrap"><table><tr><th></th><th>Planned</th><th>Actual (GPS)</th><th>Difference</th></tr>
+  const el = $('#trkResult'); if (!el) return;
+  el.innerHTML = `<div class="table-wrap"><table><tr><th></th><th>Planned</th><th>Actual (GPS)</th><th>Difference</th></tr>
     ${row('Distance', num(s.plannedKm, 1) + ' km', num(s.actualKm, 1) + ' km', s.deltaPct == null ? '—' : `${sg(s.deltaKm)} km (${sg(s.deltaPct)}%)`)}
     ${row('Time', hm(s.plannedMin), hm(s.actualMin), `${sg(s.deltaMin)} min`)}
     ${row('Toll', s.plannedToll == null ? '—' : money(s.plannedToll), at ? money(at.total) + (at.complete ? '' : ' (partial)') : '—', at && s.plannedToll != null ? money(at.total - s.plannedToll) : '—')}
