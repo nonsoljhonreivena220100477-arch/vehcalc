@@ -189,7 +189,7 @@ export async function openNavigator({ route, sim = false, destName = 'Destinatio
   } catch { el.remove(); throw new Error('This device cannot draw the navigation map (WebGL is not available).'); }
 
   const coords = route.geometry.map(([la, ln]) => [ln, la]);
-  let ready = false, follow = true, headingUp = true, userZoom = null, first = true, lastHdg = null, lastState = null, lastPath = [];
+  let ready = false, follow = true, headingUp = true, userZoom = null, interacting = false, lastHdg = null, lastState = null, lastPath = [];
   let muted = readMuted(), curIdx = -2, stage = 0, wasOff = false, started = false, arrivedSaid = false;
   const synth = window.speechSynthesis;
   const say = t => { if (muted || !synth) return; try { synth.cancel(); const u = new SpeechSynthesisUtterance(t); u.lang = 'en-US'; synth.speak(u); } catch { /* optional */ } };
@@ -220,37 +220,61 @@ export async function openNavigator({ route, sim = false, destName = 'Destinatio
 
   const setFollow = on => {
     follow = on; $('#nvRecenter').style.display = on ? 'none' : 'block';
-    if (on && lastState) camera(lastState, true);
+    if (on) disp.has = false;                                  // snap straight back to the car
   };
   const user = e => e && e.originalEvent;
   map.on('dragstart', e => { if (user(e)) setFollow(false); });
   map.on('rotatestart', e => { if (user(e)) setFollow(false); });
   map.on('pitchstart', e => { if (user(e)) setFollow(false); });
-  map.on('zoomend', e => { if (user(e)) userZoom = map.getZoom(); });
+  map.on('movestart', e => { if (user(e)) interacting = true; });   // while a finger is on the map, the follow-camera stays out of the way
+  map.on('moveend', () => { interacting = false; });
+  map.on('zoomend', e => { if (user(e)) { userZoom = map.getZoom(); disp.zoom = userZoom; } });
   map.on('rotate', () => { $('#nvNeedle').style.transform = `rotate(${-map.getBearing()}deg)`; });
 
-  function camera(s, jump = false) {
-    const speed = s.speedKmh || 0, auto = speed > 100 ? 15.5 : speed > 70 ? 16 : 17, zoom = userZoom ?? auto, ll = [s.last.lng, s.last.lat];
-    if (speed > 3 && s.heading != null) lastHdg = s.heading;
-    const dur = jump || first ? 0 : 900;
-    if (headingUp) {
-      map.easeTo({ center: ll, bearing: lastHdg ?? map.getBearing(), pitch: 55, zoom, offset: [0, Math.round($('#nvMap').clientHeight * 0.18)], duration: dur, easing: t => t });
-    } else map.easeTo({ center: ll, bearing: 0, pitch: 0, zoom, offset: [0, 0], duration: dur, easing: t => t });
+  /* Smooth motion. GPS only delivers ~1 fix per second, so the arrow and camera are drawn ~30 times a second:
+     they glide toward the newest fix and are pushed a little ahead along the heading (dead reckoning, max 1.5 s). */
+  const disp = { lat: 0, lng: 0, hdg: 0, zoom: 17, has: false };
+  let tgt = null, raf = 0, lastFrame = 0;
+  const wrap = a => ((a % 360) + 540) % 360 - 180;
+  function setTarget(s) {
+    const p = s.live && (s.live.spd || 0) >= 3 ? s.live : s.last;                // standing still: use the filtered fix so the arrow does not wobble
+    if (((s.live ? s.live.spd : p.spd) || 0) > 3 && p.hdg != null) lastHdg = p.hdg;
+    tgt = { lat: p.lat, lng: p.lng, at: performance.now(), v: ((s.live ? s.live.spd : p.spd) || 0) / 3.6, hdg: lastHdg };
   }
+  function tick(ts) {
+    raf = requestAnimationFrame(tick);
+    if (ts - lastFrame < 32) return;
+    const dt = Math.min(0.2, (ts - lastFrame) / 1000); lastFrame = ts;
+    if (!tgt || !ready) return;
+    let lat = tgt.lat, lng = tgt.lng;
+    if (tgt.v > 2.5 && tgt.hdg != null) {
+      const m = tgt.v * Math.min(1.5, (performance.now() - tgt.at) / 1000), r = tgt.hdg * Math.PI / 180;
+      lat += m * Math.cos(r) / 111320; lng += m * Math.sin(r) / (111320 * Math.cos(lat * Math.PI / 180));
+    }
+    const k = disp.has ? 1 - Math.exp(-dt * 8) : 1;
+    disp.lat += (lat - disp.lat) * k; disp.lng += (lng - disp.lng) * k;
+    disp.hdg += wrap((tgt.hdg ?? disp.hdg) - disp.hdg) * k;
+    vehicle.setLngLat([disp.lng, disp.lat]).setRotation(disp.hdg);
+    if (!vehicleOn) { vehicle.addTo(map); vehicleOn = true; }
+    if (follow && !interacting) {
+      const kmh = tgt.v * 3.6, zoom = userZoom ?? (kmh > 100 ? 15.5 : kmh > 70 ? 16 : 17);
+      disp.zoom += (zoom - disp.zoom) * (disp.has ? 1 - Math.exp(-dt * 2) : 1);
+      map.jumpTo({ center: [disp.lng, disp.lat], bearing: headingUp ? disp.hdg : 0, pitch: headingUp ? 55 : 0, zoom: disp.zoom,
+        padding: { top: headingUp ? Math.round(map.getContainer().clientHeight * 0.36) : 0, bottom: 0, left: 0, right: 0 } });   // top padding puts the car in the lower part of the screen
+    }
+    disp.has = true;
+  }
+  raf = requestAnimationFrame(tick);
 
   const nextStep = along => { for (let i = 0; i < steps.length; i++) if (useful(steps[i]) && (steps[i].along > along + 8 || steps[i].mtype === 'arrive')) return i; return -1; };
   const banner = mode => { $('#nvBanner').dataset.mode = mode; };          // 'route' | 'off' | 'arrived'
 
   function update(s, path = []) {
+    if (s.error) { $('#nvSub').textContent = s.error; return; }     // keep the last good state (exit prompt, recenter and the map need it)
     lastState = s; lastPath = path;
-    if (s.error) { $('#nvSub').textContent = s.error; return; }
     if (!ready || !s.last) return;
-    const ll = [s.last.lng, s.last.lat];
-    if ((s.speedKmh || 0) > 3 && s.heading != null) lastHdg = s.heading;
-    vehicle.setLngLat(ll).setRotation(lastHdg ?? s.heading ?? 0); if (!vehicleOn) { vehicle.addTo(map); vehicleOn = true; }
+    setTarget(s);
     map.getSource('done').setData(lineGeo(path.map(([la, ln]) => [ln, la])));
-    if (follow) camera(s);
-    first = false;
     $('#nvSpeedV').textContent = Math.round(s.speedKmh || 0);
 
     const off = s.offRoute, arrived = s.remainingKm < 0.05 && s.progressPct > 90;
@@ -289,13 +313,13 @@ export async function openNavigator({ route, sim = false, destName = 'Destinatio
     const id = e.target.closest('button')?.id;
     if (id === 'nvRecenter') setFollow(true);
     if (id === 'nvMute') { muted = !muted; saveMuted(muted); showMute(); if (muted && synth) synth.cancel(); }
-    if (id === 'nvCompass') { headingUp = !headingUp; follow = true; $('#nvRecenter').style.display = 'none'; if (lastState && lastState.last) camera(lastState, true); else map.easeTo({ bearing: 0, pitch: 0 }); }
+    if (id === 'nvCompass') { headingUp = !headingUp; follow = true; $('#nvRecenter').style.display = 'none'; disp.has = false; if (!(lastState && lastState.last)) map.easeTo({ bearing: 0, pitch: 0 }); }
     if (id === 'nvExit') { if (lastState && lastState.remainingKm > 0.3 && !confirm('End this trip now?')) return; onExit(); }
   });
   setTimeout(() => map.resize(), 60);
 
   return {
     update,
-    close() { try { if (synth) synth.cancel(); } catch { } try { map.remove(); } catch { } el.remove(); }
+    close() { cancelAnimationFrame(raf); try { if (synth) synth.cancel(); } catch { } try { map.remove(); } catch { } el.remove(); }
   };
 }

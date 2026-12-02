@@ -1,7 +1,7 @@
 // Live GPS tracking: records the actually-driven path and compares it with the planned (OSRM) route.
 // Pure logic + a small Tracker class. No UI here. Points are [lat, lng] like routing.js geometry.
 // Needs HTTPS (or localhost) for navigator.geolocation. Browsers pause GPS when the screen locks or the tab is
-// backgrounded, so keep the screen on (the Tracker requests a Wake Lock where supported).
+// backgrounded, so keep the screen on (the Tracker requests a Wake Lock where supported, and asks again when you come back to the tab).
 export const CFG = {
   MAX_ACCURACY_M: 50,     // ignore fixes worse than this
   MIN_STEP_M: 8,          // ignore GPS jitter smaller than this when summing distance
@@ -59,23 +59,28 @@ export class Tracker {
     this.fixes = [];            // accepted fixes {lat,lng,t,acc,dev,along}
     this.meters = 0; this.moving = 0; this.hint = 0; this.maxAlong = 0;
     this.events = []; this.offRun = 0; this.cur = null; this.rejected = 0;
+    this.live = null;           // newest position for DRAWING (also updated on jitter fixes that are not recorded): {lat,lng,t,acc,spd,hdg}
   }
   // Feed one position. Returns the state, or null when the fix was rejected.
   push(lat, lng, t = Date.now(), acc = 0, info = {}) {
     const c = this.cfg, p = [lat, lng], prev = this.fixes[this.fixes.length - 1];
     if (acc > c.MAX_ACCURACY_M) { this.rejected++; return null; }
+    const devSpd = Number.isFinite(info.speed) && info.speed >= 0 ? info.speed * 3.6 : null;
     let step = 0;
     if (prev) {
       step = meters([prev.lat, prev.lng], p);
       const dt = (t - prev.t) / 1000;
       if (dt > 0 && step / dt * 3.6 > c.MAX_SPEED_KMH) { this.rejected++; return null; }
-      if (step < c.MIN_STEP_M) { prev.t = t; return this.state(); }          // jitter: stay in place, don't add distance
+      if (step < c.MIN_STEP_M) {                                              // jitter: stay in place, don't add distance
+        this.live = { lat, lng, t, acc, spd: devSpd ?? (dt > 0 ? step / dt * 3.6 : 0), hdg: this.live?.hdg ?? prev.hdg ?? null };
+        prev.t = t; return this.state();
+      }
       this.meters += step; this.moving += Math.max(0, dt);
     }
     const n = this.idx.nearest(p, this.hint); this.hint = n.i;
     this.maxAlong = Math.max(this.maxAlong, n.along);
     // speed (km/h) and heading (deg): use the device values when present, otherwise derive them from the last two fixes
-    let spd = Number.isFinite(info.speed) && info.speed >= 0 ? info.speed * 3.6 : null;
+    let spd = devSpd;
     let hdg = Number.isFinite(info.heading) && (spd == null || spd > 3) ? info.heading : null;
     if (prev) {
       const dt = (t - prev.t) / 1000;
@@ -84,6 +89,7 @@ export class Tracker {
       if (hdg == null) hdg = prev.hdg ?? null;
     }
     const fix = { lat, lng, t, acc, dev: n.d, along: n.along, spd: spd ?? 0, hdg }; this.fixes.push(fix);
+    this.live = { lat, lng, t, acc, spd: fix.spd, hdg: fix.hdg };
     // off-route events
     if (n.d > c.OFF_ROUTE_M) {
       this.offRun++;
@@ -100,8 +106,8 @@ export class Tracker {
     const rem = (last ? Math.max(0, this.idx.total - last.along) : this.idx.total) / 1000;
     const plannedPace = this.planned.durationMin ? this.planned.distanceKm / this.planned.durationMin * 60 : 0;
     const pace = this.moving > 30 && this.meters > 100 ? this.meters / this.moving * 3.6 : plannedPace;
-    return { fixes: this.fixes.length, last, offRoute: !!this.cur, devM: last ? last.dev : 0,
-      heading: last ? last.hdg : null, speedKmh: last ? last.spd : 0, acc: last ? last.acc : 0, remainingKm: rem, etaMin: pace > 3 ? rem / pace * 60 : null,
+    return { fixes: this.fixes.length, last, live: this.live, offRoute: !!this.cur, devM: last ? last.dev : 0,
+      heading: last ? last.hdg : null, speedKmh: this.live ? this.live.spd : (last ? last.spd : 0), acc: last ? last.acc : 0, remainingKm: rem, etaMin: pace > 3 ? rem / pace * 60 : null,
       actualKm: this.meters / 1000, progressPct: this.idx.total ? Math.min(100, this.maxAlong / this.idx.total * 100) : 0, rejected: this.rejected };
   }
   summary() {
@@ -126,13 +132,18 @@ export class Tracker {
   }
 
   /* ---- browser GPS ---- */
+  async getLock() {                                   // screen Wake Lock: released by the browser whenever the tab is hidden, so ask again on return
+    try { if (this.lock && !this.lock.released) return; this.lock = await navigator.wakeLock?.request('screen'); } catch { /* optional */ }
+  }
   async start() {
     if (!('geolocation' in navigator)) throw new Error('This device/browser has no GPS support.');
     this.reset();
-    try { this.lock = await navigator.wakeLock?.request('screen'); } catch { /* optional */ }
+    await this.getLock();
+    this.onVis = () => { if (document.visibilityState === 'visible' && this.watch != null) this.getLock(); };
+    document.addEventListener('visibilitychange', this.onVis);
     this.watch = navigator.geolocation.watchPosition(
       pos => { const s = this.push(pos.coords.latitude, pos.coords.longitude, pos.timestamp, pos.coords.accuracy, { heading: pos.coords.heading, speed: pos.coords.speed }); if (s) this.onUpdate(s); },
-      err => this.onUpdate({ error: err.code === 1 ? 'Location permission denied.' : err.message }),
+      err => this.onUpdate({ error: err.code === 1 ? 'Location permission denied.' : err.code === 3 ? 'GPS signal lost. Waiting for a fix…' : err.message }),
       { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
   }
   // Test mode: replays the planned route as if driving it (laptop GPS is too inaccurate to test with).
@@ -154,6 +165,7 @@ export class Tracker {
     if (this.sim) { clearInterval(this.sim); this.sim = null; }
     if (this.watch != null) navigator.geolocation.clearWatch(this.watch);
     this.watch = null; try { this.lock?.release(); } catch { } this.lock = null;
+    if (this.onVis) { document.removeEventListener('visibilitychange', this.onVis); this.onVis = null; }
     return this.summary();
   }
 }
