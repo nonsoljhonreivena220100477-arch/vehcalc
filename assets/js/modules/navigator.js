@@ -1,5 +1,6 @@
-// Full-screen, Google-Maps-style trip view: MapLibre GL map (rotates with your heading, 3D tilt), planned route drawn,
-// turn-by-turn banner, ETA panel, voice prompts. Pure UI: the GPS logic stays in livetrack.js.
+// Full-screen trip view: MapLibre GL map (rotates with your heading, 3D tilt), planned route drawn,
+// turn-by-turn card, floating trip sheet, voice prompts. Pure UI: the GPS logic stays in livetrack.js.
+// Look: violet palette, frosted floating panels, desaturated map so the route is the loudest thing on screen.
 // Map tiles: OpenStreetMap raster tiles (fine for testing; for heavy production use get a tile provider).
 import { makeRouteIndex } from './livetrack.js';
 
@@ -65,57 +66,138 @@ export function primeVoice() {                                // call inside the
 const readMuted = () => { try { return localStorage.getItem('ivr:navMute') === '1'; } catch { return false; } };
 const saveMuted = v => { try { localStorage.setItem('ivr:navMute', v ? '1' : '0'); } catch { /* optional */ } };
 
+/* ---------- Look & feel ---------- */
+const STYLE_ID = 'nv-style';
+const CSS = `
+.nv{--ink:#1e0a3c;--deep:#2e1065;--violet:#7c3aed;--lav:#c4b5fd;--soft:#f3efff;--muted:#6b5b8f;--rose:#e11d48;
+  position:fixed;inset:0;z-index:9999;background:var(--deep);color:var(--ink);-webkit-font-smoothing:antialiased;
+  font-family:"Poppins",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.nv *{box-sizing:border-box}
+.nv button{font-family:inherit}
+.nv button:focus-visible{outline:3px solid var(--lav);outline-offset:2px}
+.nv-map{position:absolute;inset:0}
+
+.nv-turn{position:absolute;z-index:5;left:10px;right:10px;top:calc(10px + env(safe-area-inset-top,0px));display:flex;gap:14px;align-items:center;
+  padding:12px 16px 12px 12px;border-radius:26px;color:#fff;background:linear-gradient(135deg,#3b0f8c 0%,#6d28d9 100%);
+  box-shadow:0 14px 34px rgba(46,16,101,.45);transition:background .3s}
+.nv-turn[data-mode=off]{background:linear-gradient(135deg,#9f1239 0%,#e11d48 100%)}
+.nv-turn[data-mode=arrived]{background:linear-gradient(135deg,#047857 0%,#10b981 100%)}
+.nv-ticon{flex:none;width:66px;height:66px;border-radius:20px;background:rgba(255,255,255,.16);display:grid;place-items:center;font-size:38px;line-height:1;font-weight:700}
+.nv-tbody{min-width:0;flex:1}
+.nv-tdist{font-size:30px;font-weight:700;line-height:1.05;letter-spacing:-.02em}
+.nv-ttext{margin-top:3px;font-size:15px;opacity:.95;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nv-tthen{margin-top:7px;display:inline-block;max-width:100%;padding:3px 11px;border-radius:999px;background:rgba(255,255,255,.16);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;vertical-align:top}
+.nv-tthen:empty{display:none}
+
+.nv-tools{position:absolute;z-index:5;right:12px;top:calc(158px + env(safe-area-inset-top,0px));display:flex;flex-direction:column;gap:10px}
+.nv-btn{width:48px;height:48px;border-radius:16px;border:0;cursor:pointer;display:grid;place-items:center;color:var(--deep);
+  background:rgba(255,255,255,.88);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);box-shadow:0 6px 18px rgba(46,16,101,.3);transition:transform .12s}
+.nv-btn:active{transform:scale(.95)}
+#nvNeedle{display:inline-grid;transition:transform .2s}
+
+.nv-bottom{position:absolute;z-index:5;left:10px;right:10px;bottom:calc(10px + env(safe-area-inset-bottom,0px));display:flex;flex-direction:column;gap:10px;pointer-events:none}
+.nv-bottom>*{pointer-events:auto}
+.nv-row{display:flex;justify-content:space-between;align-items:flex-end;pointer-events:none}
+.nv-row>*{pointer-events:auto}
+.nv-speed{width:70px;height:70px;border-radius:24px;background:var(--ink);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1;box-shadow:0 8px 22px rgba(30,10,60,.5)}
+.nv-speed b{font-size:27px;font-weight:700;letter-spacing:-.02em}
+.nv-speed small{margin-top:4px;font-size:10.5px;opacity:.7}
+.nv-recenter{display:none;border:0;cursor:pointer;padding:13px 20px;border-radius:999px;background:var(--violet);color:#fff;font-size:14px;font-weight:600;box-shadow:0 8px 22px rgba(109,40,217,.55)}
+
+.nv-sheet{padding:16px 14px 12px 20px;border-radius:30px;background:rgba(255,255,255,.93);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);box-shadow:0 -4px 34px rgba(46,16,101,.32)}
+.nv-main{display:flex;align-items:center;gap:14px}
+.nv-stats{flex:1;min-width:0;display:flex;justify-content:space-between;gap:10px}
+.nv-stat{min-width:0}
+.nv-stat b{display:block;font-size:21px;font-weight:700;line-height:1.1;color:var(--deep);white-space:nowrap;letter-spacing:-.01em}
+.nv-stat.big b{font-size:25px;color:var(--violet)}
+.nv-stat span{font-size:12px;color:var(--muted)}
+.nv-exit{flex:none;width:54px;height:54px;border-radius:19px;border:0;cursor:pointer;display:grid;place-items:center;background:var(--rose);color:#fff;box-shadow:0 8px 20px rgba(225,29,72,.4)}
+.nv-exit:active{transform:scale(.95)}
+.nv-prog{margin-top:14px;height:6px;border-radius:99px;background:var(--soft);overflow:hidden}
+.nv-prog i{display:block;height:100%;width:0;border-radius:inherit;background:linear-gradient(90deg,#a78bfa,#7c3aed);transition:width .6s ease}
+.nv-foot{margin-top:9px;display:flex;justify-content:space-between;align-items:baseline;gap:10px;font-size:12px;color:var(--muted)}
+.nv-attr{font-size:10px;opacity:.75;white-space:nowrap}
+
+.nv-car{width:60px;height:60px;position:relative}
+.nv-car .pulse{position:absolute;inset:8px;border-radius:50%;background:rgba(124,58,237,.3);animation:nvPulse 2.2s ease-out infinite}
+.nv-car svg{position:absolute;inset:0;filter:drop-shadow(0 3px 5px rgba(46,16,101,.5))}
+.nv-start{width:20px;height:20px;border-radius:50%;background:#fff;border:5px solid var(--violet);box-shadow:0 2px 8px rgba(46,16,101,.45)}
+.nv-dest svg{display:block;filter:drop-shadow(0 4px 5px rgba(46,16,101,.45))}
+@keyframes nvPulse{0%{transform:scale(.7);opacity:.9}100%{transform:scale(1.55);opacity:0}}
+@media (prefers-reduced-motion:reduce){.nv-car .pulse{animation:none}.nv-prog i,.nv-turn,#nvNeedle,.nv-btn{transition:none}}
+`;
+function injectStyles() {
+  if (document.getElementById(STYLE_ID)) return;
+  const s = document.createElement('style'); s.id = STYLE_ID; s.textContent = CSS; document.head.appendChild(s);
+}
+const svg = (inner, size = 24) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${inner}</svg>`;
+const ICON_VOICE_ON = svg('<path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/>');
+const ICON_VOICE_OFF = svg('<path d="M11 5 6 9H3v6h3l5 4z" fill="currentColor"/><path d="m16 9 5 6"/><path d="m21 9-5 6"/>');
+const ICON_NEEDLE = '<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M12 2.5 17 13H7z" fill="#e11d48"/><path d="M12 21.5 7 11h10z" fill="#7c3aed"/></svg>';
+const ICON_CLOSE = svg('<path d="M6 6l12 12"/><path d="M18 6 6 18"/>', 26);
+const CAR_SVG = '<span class="pulse"></span><svg viewBox="0 0 60 60" aria-hidden="true"><path d="M30 9 43 47 30 39 17 47z" fill="#7c3aed" stroke="#fff" stroke-width="3.5" stroke-linejoin="round"/></svg>';
+const PIN_SVG = '<svg viewBox="0 0 36 46" width="36" height="46" aria-hidden="true"><path d="M18 2C9.2 2 2 9 2 17.6 2 29 18 44 18 44s16-15 16-26.4C34 9 26.8 2 18 2z" fill="#4c1d95" stroke="#fff" stroke-width="3"/><circle cx="18" cy="17.5" r="6" fill="#fff"/></svg>';
+
 /* ---------- The navigation screen ---------- */
 const lineGeo = coords => ({ type: 'Feature', geometry: { type: 'LineString', coordinates: coords } });
-const circleBtn = 'width:46px;height:46px;border-radius:50%;background:#fff;color:#222;border:0;box-shadow:0 2px 8px rgba(0,0,0,.35);font-size:20px;cursor:pointer;display:flex;align-items:center;justify-content:center';
 
 // opts: { route, sim, destName, onExit }. Returns { update(trackerState, pathLatLng), close() }.
 export async function openNavigator({ route, sim = false, destName = 'Destination', onExit = () => { } }) {
   const ml = await loadMapLibre();
+  injectStyles();
   const steps = prepareSteps(route);
   const el = document.createElement('div');
-  el.style.cssText = 'position:fixed;inset:0;z-index:9999;background:#111;display:flex;flex-direction:column;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif';
+  el.className = 'nv';
   el.innerHTML = `
-    <div style="position:relative;flex:1;min-height:0">
-      <div id="nvMap" style="position:absolute;inset:0"></div>
-      <div id="nvBanner" style="position:absolute;left:10px;right:10px;top:calc(10px + env(safe-area-inset-top,0px));background:#0b5f55;color:#fff;border-radius:14px;padding:10px 14px;box-shadow:0 4px 14px rgba(0,0,0,.4);display:flex;gap:14px;align-items:center;z-index:5">
-        <div id="nvIcon" style="font-size:44px;line-height:1;width:50px;text-align:center">↑</div>
-        <div style="min-width:0;flex:1"><div id="nvDist" style="font-size:28px;font-weight:700;line-height:1.1">Starting…</div>
-          <div id="nvText" style="font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Heading to ${destName.replace(/[<&]/g, '')}</div>
-          <div id="nvThen" style="font-size:13px;opacity:.85"></div></div></div>
-      <div style="position:absolute;right:12px;top:calc(120px + env(safe-area-inset-top,0px));display:flex;flex-direction:column;gap:10px;z-index:5">
-        <button id="nvCompass" aria-label="Toggle north-up / heading-up" style="${circleBtn}"><span id="nvNeedle" style="display:inline-block;color:#d93025;transition:transform .2s">▲</span></button>
-        <button id="nvMute" aria-label="Voice on/off" style="${circleBtn}">🔊</button></div>
-      <button id="nvRecenter" style="display:none;position:absolute;right:12px;bottom:14px;z-index:5;background:#fff;color:#1a73e8;border:0;border-radius:24px;padding:11px 18px;font-weight:600;box-shadow:0 2px 8px rgba(0,0,0,.35);cursor:pointer">⌖ Recenter</button>
-      <div id="nvSpeed" style="position:absolute;left:12px;bottom:14px;z-index:5;width:64px;height:64px;border-radius:50%;background:#fff;color:#111;box-shadow:0 2px 8px rgba(0,0,0,.35);display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1"><b id="nvSpeedV" style="font-size:24px">0</b><small style="font-size:10px;color:#666">km/h</small></div>
-    </div>
-    <div style="background:#fff;color:#111;padding:10px 16px calc(10px + env(safe-area-inset-bottom,0px));box-shadow:0 -3px 12px rgba(0,0,0,.3);display:flex;align-items:center;justify-content:space-between;gap:12px">
-      <div style="min-width:0"><div id="nvEta" style="font-size:24px;font-weight:700;color:#188038">— min</div>
-        <div id="nvSub" style="font-size:14px;color:#555">Acquiring GPS signal…</div></div>
-      <button id="nvExit" style="background:#d93025;color:#fff;border:0;border-radius:24px;padding:12px 26px;font-size:16px;font-weight:700;cursor:pointer">Exit</button>
-    </div>`;
+    <div id="nvMap" class="nv-map"></div>
+    <div id="nvBanner" class="nv-turn" data-mode="route">
+      <div id="nvIcon" class="nv-ticon">↑</div>
+      <div class="nv-tbody"><div id="nvDist" class="nv-tdist">Starting…</div>
+        <div id="nvText" class="nv-ttext"></div>
+        <div id="nvThen" class="nv-tthen"></div></div></div>
+    <div class="nv-tools">
+      <button id="nvCompass" class="nv-btn" aria-label="Switch between heading-up and north-up"><span id="nvNeedle">${ICON_NEEDLE}</span></button>
+      <button id="nvMute" class="nv-btn" aria-label="Turn voice on or off"></button></div>
+    <div class="nv-bottom">
+      <div class="nv-row">
+        <div id="nvSpeed" class="nv-speed"><b id="nvSpeedV">0</b><small>km/h</small></div>
+        <button id="nvRecenter" class="nv-recenter">Recenter</button></div>
+      <div class="nv-sheet">
+        <div class="nv-main">
+          <div class="nv-stats">
+            <div class="nv-stat big"><b id="nvEta">—</b><span>to go</span></div>
+            <div class="nv-stat"><b id="nvKm">—</b><span>km left</span></div>
+            <div class="nv-stat"><b id="nvArr">—</b><span>arrival</span></div></div>
+          <button id="nvExit" class="nv-exit" aria-label="End trip" title="End trip">${ICON_CLOSE}</button></div>
+        <div class="nv-prog"><i id="nvProg"></i></div>
+        <div class="nv-foot"><span id="nvSub">Acquiring GPS signal…</span><span class="nv-attr">© OpenStreetMap contributors · MapLibre</span></div></div></div>`;
   document.body.appendChild(el);
   const $ = s => el.querySelector(s);
+  $('#nvText').textContent = `Heading to ${destName}`;
 
   let map;
   try {
     const b0 = route.geometry[0];
     map = new ml.Map({
       container: $('#nvMap'), center: [b0[1], b0[0]], zoom: 12, maxPitch: 70, attributionControl: false,
-      style: { version: 8, sources: { osm: { type: 'raster', tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize: 256, maxzoom: 19, attribution: '© OpenStreetMap contributors' } }, layers: [{ id: 'osm', type: 'raster', source: 'osm' }] }
+      style: { version: 8,
+        sources: { osm: { type: 'raster', tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize: 256, maxzoom: 19, attribution: '© OpenStreetMap contributors' } },
+        layers: [
+          { id: 'osm', type: 'raster', source: 'osm', paint: { 'raster-saturation': -0.7, 'raster-contrast': 0.05, 'raster-brightness-min': 0.08 } },   // calm, washed-out base so the route stands out
+          { id: 'tint', type: 'background', paint: { 'background-color': '#7c3aed', 'background-opacity': 0.09 } }] }                                  // faint violet wash
     });
   } catch { el.remove(); throw new Error('This device cannot draw the navigation map (WebGL is not available).'); }
-  map.addControl(new ml.AttributionControl({ compact: true }), 'bottom-right');
 
   const coords = route.geometry.map(([la, ln]) => [ln, la]);
-  let ready = false, follow = true, headingUp = true, userZoom = null, first = true, lastHdg = null, lastState = null;
+  let ready = false, follow = true, headingUp = true, userZoom = null, first = true, lastHdg = null, lastState = null, lastPath = [];
   let muted = readMuted(), curIdx = -2, stage = 0, wasOff = false, started = false, arrivedSaid = false;
   const synth = window.speechSynthesis;
   const say = t => { if (muted || !synth) return; try { synth.cancel(); const u = new SpeechSynthesisUtterance(t); u.lang = 'en-US'; synth.speak(u); } catch { /* optional */ } };
-  $('#nvMute').textContent = muted ? '🔇' : '🔊';
+  const showMute = () => { $('#nvMute').innerHTML = muted ? ICON_VOICE_OFF : ICON_VOICE_ON; };
+  showMute();
 
   const vehicleEl = document.createElement('div');
-  vehicleEl.innerHTML = '<svg viewBox="0 0 44 44" width="48" height="48"><circle cx="22" cy="22" r="20" fill="#1a73e8" fill-opacity=".22"/><path d="M22 5 L33 36 L22 29 L11 36 Z" fill="#1a73e8" stroke="#fff" stroke-width="2.5" stroke-linejoin="round"/></svg>';
+  vehicleEl.className = 'nv-car'; vehicleEl.innerHTML = CAR_SVG;
   const vehicle = new ml.Marker({ element: vehicleEl, rotationAlignment: 'map', pitchAlignment: 'map' });
   let vehicleOn = false;
 
@@ -123,13 +205,15 @@ export async function openNavigator({ route, sim = false, destName = 'Destinatio
     const w = (a, b, c, d) => ['interpolate', ['linear'], ['zoom'], 8, a, 12, b, 16, c, 19, d];
     map.addSource('plan', { type: 'geojson', data: lineGeo(coords) });
     map.addLayer({ id: 'plan-casing', type: 'line', source: 'plan', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#ffffff', 'line-width': w(6, 11, 20, 34) } });
-    map.addLayer({ id: 'plan-line', type: 'line', source: 'plan', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#4285f4', 'line-width': w(3, 6, 12, 22) } });
+    map.addLayer({ id: 'plan-line', type: 'line', source: 'plan', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#7c3aed', 'line-width': w(3, 6, 12, 22) } });
     map.addSource('done', { type: 'geojson', data: lineGeo([]) });
-    map.addLayer({ id: 'done-line', type: 'line', source: 'done', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#8d99a6', 'line-width': w(2, 4, 8, 14), 'line-opacity': 0.95 } });
-    new ml.Marker({ color: '#188038' }).setLngLat(coords[0]).addTo(map);
-    new ml.Marker({ color: '#d93025' }).setLngLat(coords[coords.length - 1]).addTo(map);
+    map.addLayer({ id: 'done-line', type: 'line', source: 'done', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#d8ccff', 'line-width': w(2, 4, 8, 14), 'line-opacity': 0.95 } });
+    const startEl = document.createElement('div'); startEl.className = 'nv-start';
+    const destEl = document.createElement('div'); destEl.className = 'nv-dest'; destEl.innerHTML = PIN_SVG;
+    new ml.Marker({ element: startEl }).setLngLat(coords[0]).addTo(map);
+    new ml.Marker({ element: destEl, anchor: 'bottom' }).setLngLat(coords[coords.length - 1]).addTo(map);
     const bb = coords.reduce((b, c) => b.extend(c), new ml.LngLatBounds(coords[0], coords[0]));
-    map.fitBounds(bb, { padding: 60, duration: 0 });
+    map.fitBounds(bb, { padding: { top: 150, bottom: 170, left: 40, right: 40 }, duration: 0 });
     ready = true;
     if (lastState) update(lastState, lastPath);
   });
@@ -150,13 +234,12 @@ export async function openNavigator({ route, sim = false, destName = 'Destinatio
     if (speed > 3 && s.heading != null) lastHdg = s.heading;
     const dur = jump || first ? 0 : 900;
     if (headingUp) {
-      map.easeTo({ center: ll, bearing: lastHdg ?? map.getBearing(), pitch: 55, zoom, offset: [0, Math.round($('#nvMap').clientHeight * 0.22)], duration: dur, easing: t => t });
+      map.easeTo({ center: ll, bearing: lastHdg ?? map.getBearing(), pitch: 55, zoom, offset: [0, Math.round($('#nvMap').clientHeight * 0.18)], duration: dur, easing: t => t });
     } else map.easeTo({ center: ll, bearing: 0, pitch: 0, zoom, offset: [0, 0], duration: dur, easing: t => t });
   }
 
   const nextStep = along => { for (let i = 0; i < steps.length; i++) if (useful(steps[i]) && (steps[i].along > along + 8 || steps[i].mtype === 'arrive')) return i; return -1; };
-  const banner = bg => { $('#nvBanner').style.background = bg; };
-  let lastPath = [];
+  const banner = mode => { $('#nvBanner').dataset.mode = mode; };          // 'route' | 'off' | 'arrived'
 
   function update(s, path = []) {
     lastState = s; lastPath = path;
@@ -172,13 +255,13 @@ export async function openNavigator({ route, sim = false, destName = 'Destinatio
 
     const off = s.offRoute, arrived = s.remainingKm < 0.05 && s.progressPct > 90;
     if (arrived) {
-      banner('#188038'); $('#nvIcon').textContent = '⚑'; $('#nvDist').textContent = 'Arrived'; $('#nvText').textContent = `You have arrived at ${destName}`; $('#nvThen').textContent = '';
+      banner('arrived'); $('#nvIcon').textContent = '⚑'; $('#nvDist').textContent = 'Arrived'; $('#nvText').textContent = `You have arrived at ${destName}`; $('#nvThen').textContent = '';
       if (!arrivedSaid) { arrivedSaid = true; say('You have arrived at your destination.'); }
     } else if (off) {
-      banner('#b3261e'); $('#nvIcon').textContent = '⚠'; $('#nvDist').textContent = 'Off route'; $('#nvText').textContent = `${Math.round(s.devM)} m from the planned route`; $('#nvThen').textContent = '';
+      banner('off'); $('#nvIcon').textContent = '⚠'; $('#nvDist').textContent = 'Off route'; $('#nvText').textContent = `${Math.round(s.devM)} m from the planned route`; $('#nvThen').textContent = '';
       if (!wasOff) { say('You are off route.'); if (navigator.vibrate) navigator.vibrate([300, 100, 300]); }
     } else {
-      banner('#0b5f55');
+      banner('route');
       const i = nextStep(s.last.along);
       if (i >= 0) {
         const st = steps[i], d = Math.max(0, st.along - s.last.along);
@@ -193,16 +276,19 @@ export async function openNavigator({ route, sim = false, destName = 'Destinatio
       }
     }
     wasOff = off;
+    if (Number.isFinite(s.remainingKm)) $('#nvKm').textContent = s.remainingKm.toFixed(1);
     if (s.etaMin != null) {
       $('#nvEta').textContent = fmtMin(s.etaMin);
-      $('#nvSub').textContent = `${s.remainingKm.toFixed(1)} km · ${new Date(Date.now() + s.etaMin * 60000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}${sim ? ' · simulation' : ` · GPS ±${Math.round(s.acc || 0)} m`}`;
+      $('#nvArr').textContent = new Date(Date.now() + s.etaMin * 60000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
     }
+    $('#nvProg').style.width = Math.max(0, Math.min(100, s.progressPct || 0)) + '%';
+    $('#nvSub').textContent = sim ? 'Simulation' : `GPS ±${Math.round(s.acc || 0)} m`;
   }
 
   el.addEventListener('click', e => {
     const id = e.target.closest('button')?.id;
     if (id === 'nvRecenter') setFollow(true);
-    if (id === 'nvMute') { muted = !muted; saveMuted(muted); $('#nvMute').textContent = muted ? '🔇' : '🔊'; if (muted && synth) synth.cancel(); }
+    if (id === 'nvMute') { muted = !muted; saveMuted(muted); showMute(); if (muted && synth) synth.cancel(); }
     if (id === 'nvCompass') { headingUp = !headingUp; follow = true; $('#nvRecenter').style.display = 'none'; if (lastState && lastState.last) camera(lastState, true); else map.easeTo({ bearing: 0, pitch: 0 }); }
     if (id === 'nvExit') { if (lastState && lastState.remainingKm > 0.3 && !confirm('End this trip now?')) return; onExit(); }
   });
