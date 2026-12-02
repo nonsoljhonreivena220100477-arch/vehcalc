@@ -16,6 +16,10 @@ export const meters = (a, b) => {
   const cos = Math.cos(((a[0] + b[0]) / 2) * Math.PI / 180);
   return Math.hypot((a[0] - b[0]) * K, (a[1] - b[1]) * K * cos);
 };
+export const bearing = (a, b) => {   // degrees clockwise from north, a -> b ([lat,lng])
+  const r = x => x * Math.PI / 180, y = Math.sin(r(b[1] - a[1])) * Math.cos(r(b[0])), x = Math.cos(r(a[0])) * Math.sin(r(b[0])) - Math.sin(r(a[0])) * Math.cos(r(b[0])) * Math.cos(r(b[1] - a[1]));
+  return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+};
 // meters from p to segment a-b, plus t (0..1) of the closest point
 function segInfo(p, a, b) {
   const cos = Math.cos(p[0] * Math.PI / 180), x = q => (q[1] - p[1]) * K * cos, y = q => (q[0] - p[0]) * K;
@@ -57,7 +61,7 @@ export class Tracker {
     this.events = []; this.offRun = 0; this.cur = null; this.rejected = 0;
   }
   // Feed one position. Returns the state, or null when the fix was rejected.
-  push(lat, lng, t = Date.now(), acc = 0) {
+  push(lat, lng, t = Date.now(), acc = 0, info = {}) {
     const c = this.cfg, p = [lat, lng], prev = this.fixes[this.fixes.length - 1];
     if (acc > c.MAX_ACCURACY_M) { this.rejected++; return null; }
     let step = 0;
@@ -70,7 +74,16 @@ export class Tracker {
     }
     const n = this.idx.nearest(p, this.hint); this.hint = n.i;
     this.maxAlong = Math.max(this.maxAlong, n.along);
-    const fix = { lat, lng, t, acc, dev: n.d, along: n.along }; this.fixes.push(fix);
+    // speed (km/h) and heading (deg): use the device values when present, otherwise derive them from the last two fixes
+    let spd = Number.isFinite(info.speed) && info.speed >= 0 ? info.speed * 3.6 : null;
+    let hdg = Number.isFinite(info.heading) && (spd == null || spd > 3) ? info.heading : null;
+    if (prev) {
+      const dt = (t - prev.t) / 1000;
+      if (spd == null && dt > 0) spd = step / dt * 3.6;
+      if (hdg == null && step >= c.MIN_STEP_M) hdg = bearing([prev.lat, prev.lng], p);
+      if (hdg == null) hdg = prev.hdg ?? null;
+    }
+    const fix = { lat, lng, t, acc, dev: n.d, along: n.along, spd: spd ?? 0, hdg }; this.fixes.push(fix);
     // off-route events
     if (n.d > c.OFF_ROUTE_M) {
       this.offRun++;
@@ -84,7 +97,11 @@ export class Tracker {
   }
   state() {
     const last = this.fixes[this.fixes.length - 1];
+    const rem = (last ? Math.max(0, this.idx.total - last.along) : this.idx.total) / 1000;
+    const plannedPace = this.planned.durationMin ? this.planned.distanceKm / this.planned.durationMin * 60 : 0;
+    const pace = this.moving > 30 && this.meters > 100 ? this.meters / this.moving * 3.6 : plannedPace;
     return { fixes: this.fixes.length, last, offRoute: !!this.cur, devM: last ? last.dev : 0,
+      heading: last ? last.hdg : null, speedKmh: last ? last.spd : 0, acc: last ? last.acc : 0, remainingKm: rem, etaMin: pace > 3 ? rem / pace * 60 : null,
       actualKm: this.meters / 1000, progressPct: this.idx.total ? Math.min(100, this.maxAlong / this.idx.total * 100) : 0, rejected: this.rejected };
   }
   summary() {
@@ -114,11 +131,27 @@ export class Tracker {
     this.reset();
     try { this.lock = await navigator.wakeLock?.request('screen'); } catch { /* optional */ }
     this.watch = navigator.geolocation.watchPosition(
-      pos => { const s = this.push(pos.coords.latitude, pos.coords.longitude, pos.timestamp, pos.coords.accuracy); if (s) this.onUpdate(s); },
+      pos => { const s = this.push(pos.coords.latitude, pos.coords.longitude, pos.timestamp, pos.coords.accuracy, { heading: pos.coords.heading, speed: pos.coords.speed }); if (s) this.onUpdate(s); },
       err => this.onUpdate({ error: err.code === 1 ? 'Location permission denied.' : err.message }),
       { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
   }
+  // Test mode: replays the planned route as if driving it (laptop GPS is too inaccurate to test with).
+  simulate(speedKmh = 60, tickMs = 500) {
+    this.reset(); const g = this.planned.geometry; let i = 1, t = Date.now(), pos = g[0].slice();
+    const stepM = speedKmh / 3.6 * 6;                    // each tick = 6 simulated seconds of driving
+    this.sim = setInterval(() => {
+      let left = stepM;
+      while (i < g.length && left > 0) {
+        const d = meters(pos, g[i]);
+        if (d <= left) { left -= d; pos = g[i].slice(); i++; } else { const f = left / d; pos = [pos[0] + (g[i][0] - pos[0]) * f, pos[1] + (g[i][1] - pos[1]) * f]; left = 0; }
+      }
+      t += 6000;
+      const s = this.push(pos[0], pos[1], t, 5, { speed: speedKmh / 3.6 }); if (s) this.onUpdate(s);
+      if (i >= g.length) { clearInterval(this.sim); this.sim = null; this.onUpdate({ done: true }); }
+    }, tickMs);
+  }
   stop() {
+    if (this.sim) { clearInterval(this.sim); this.sim = null; }
     if (this.watch != null) navigator.geolocation.clearWatch(this.watch);
     this.watch = null; try { this.lock?.release(); } catch { } this.lock = null;
     return this.summary();

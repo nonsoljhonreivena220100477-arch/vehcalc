@@ -329,7 +329,7 @@ function planner() {
     <details style="margin-top:8px"><summary>Detection report (send this if toll is not detected)</summary><pre id="tollReport" style="white-space:pre-wrap;font-size:12px;user-select:all"></pre></details></div></div>
   <div><div class="card"><div id="map"></div><p class="note">Map data © OpenStreetMap contributors. Route duration is an estimate, not live traffic.</p></div>
     <div class="card"><h3>3. Live tracking (GPS)</h3>
-      <div class="row"><button class="btn" id="trkStart">Start tracking</button><button class="btn danger" id="trkStop" disabled>Stop &amp; compare</button><button class="btn sec" id="trkGpx" disabled>Download GPX</button></div>
+      <div class="row"><button class="btn" id="trkStart">Start tracking</button><button class="btn danger" id="trkStop" disabled>Stop &amp; compare</button><button class="btn sec" id="trkFollow" disabled>Following ✓</button><button class="btn sec" id="trkGpx" disabled>Download GPX</button><button class="btn sec" id="trkSim">Simulate drive</button></div>
       <div id="trkLive" class="note">Select a route first, then start tracking on the phone inside the vehicle (needs HTTPS, keep the screen on).</div>
       <div id="trkResult"></div></div>
   </div></div>
@@ -363,6 +363,8 @@ function planner() {
     if (b.id === 'trkStart') await startTrack();
     if (b.id === 'trkStop') await stopTrack();
     if (b.id === 'trkGpx') downloadGpx();
+    if (b.id === 'trkFollow') setFollow(true);
+    if (b.id === 'trkSim') await startTrack(true);
     if (b.id === 'addTollSeg') { P.tollSegs.push({ way: 'slex', a: '', b: '' }); renderTollSegs(); }
     if (b.dataset.rmseg !== undefined) { P.tollSegs.splice(+b.dataset.rmseg, 1); renderTollSegs(); updateToll(); }
     if (b.dataset.pick !== undefined) pickRoute(+b.dataset.pick);
@@ -634,27 +636,48 @@ function settings() {
 }
 
 /* ---------- Live tracking (GPS) vs planned route ---------- */
-let TRK = null, trkLine = null, trkDot = null;
-function stopTrackSilently() { if (TRK) { try { TRK.stop(); } catch { } TRK = null; } trkLine = trkDot = null; }
+let TRK = null, trkLine = null, trkDot = null, trkAcc = null, trkFollow = true;
+const trkArrow = (deg, off) => { const c = off ? '#d12' : '#1a73e8'; return `<div style="width:34px;height:34px;transform:rotate(${deg || 0}deg);transition:transform .3s"><svg viewBox="0 0 34 34" width="34" height="34"><circle cx="17" cy="17" r="15" fill="${c}" fill-opacity=".18"/><path d="M17 4 L26 27 L17 22 L8 27 Z" fill="${c}" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg></div>`; };
+function stopTrackSilently() { if (TRK) { try { TRK.stop(); } catch { } TRK = null; } trkLine = trkDot = trkAcc = null; trkFollow = true; }
+function trkButtons(running) {
+  const set = (id, d) => { const el = $('#' + id); if (el) el.disabled = d; };
+  set('trkStart', running); set('trkSim', running); set('trkStop', !running); set('trkFollow', !running); set('trkGpx', !running);
+}
+function setFollow(on) {
+  trkFollow = on;
+  const b = $('#trkFollow'); if (b) b.textContent = on ? 'Following ✓' : 'Recenter';
+  const last = TRK && TRK.fixes[TRK.fixes.length - 1];
+  if (on && last && map) map.setView([last.lat, last.lng], Math.max(map.getZoom(), 16), { animate: true });
+}
 
-async function startTrack() {
+async function startTrack(sim = false) {
   const r = P.routes[P.sel];
   if (!r) return toast('Select a route first. That route is the plan to compare against.', true);
   stopTrackSilently();
   TRK = new Tracker({ geometry: r.geometry, distanceKm: r.distanceKm, durationMin: r.durationMin }, s => {
     if (s.error) { $('#trkLive').textContent = s.error; return; }
+    if (s.done) return stopTrack();                         // simulation reached the destination
     if (!map || !TRK) return;
     const ll = [s.last.lat, s.last.lng];
-    trkLine ? trkLine.setLatLngs(TRK.path()) : (trkLine = L.polyline(TRK.path(), { color: '#d12', weight: 4 }).addTo(map));
-    trkDot ? trkDot.setLatLng(ll) : (trkDot = L.circleMarker(ll, { radius: 8, color: '#d12', fillOpacity: 1 }).addTo(map));
-    $('#trkLive').innerHTML = `${s.offRoute ? '<span class="badge b-bad">OFF ROUTE</span>' : '<span class="badge b-ok">On route</span>'} `
-      + `${num(s.actualKm, 2)} km driven · ${Math.round(s.progressPct)}% of plan · ${Math.round(s.devM)} m from planned line · ${s.fixes} GPS points`;
+    const icon = L.divIcon({ className: '', html: trkArrow(s.heading, s.offRoute), iconSize: [34, 34], iconAnchor: [17, 17] });
+    if (trkDot) { trkDot.setLatLng(ll); trkDot.setIcon(icon); } else trkDot = L.marker(ll, { icon, zIndexOffset: 1000 }).addTo(map);
+    if (trkAcc) { trkAcc.setLatLng(ll); trkAcc.setRadius(s.acc || 0); } else trkAcc = L.circle(ll, { radius: s.acc || 0, color: '#1a73e8', weight: 1, fillOpacity: 0.1, interactive: false }).addTo(map);
+    trkLine ? trkLine.setLatLngs(TRK.path()) : (trkLine = L.polyline(TRK.path(), { color: '#1a73e8', weight: 5, opacity: 0.9 }).addTo(map));
+    if (trkFollow) map.setView(ll, Math.max(map.getZoom(), 16), { animate: true });
+    if (s.offRoute && !TRK.wasOff && navigator.vibrate) navigator.vibrate([300, 100, 300]);
+    TRK.wasOff = s.offRoute;
+    $('#trkLive').innerHTML = `<div style="display:flex;gap:18px;flex-wrap:wrap;align-items:flex-end">
+      <div><b style="font-size:30px">${Math.round(s.speedKmh || 0)}</b> <small>km/h</small></div>
+      <div><b>${num(s.remainingKm, 1)} km</b><br><small>to go${s.etaMin != null ? ' · ETA ' + hm(s.etaMin) : ''}</small></div>
+      <div><b>${num(s.actualKm, 2)} km</b><br><small>driven · ${Math.round(s.progressPct)}% of plan</small></div></div>
+      <div style="margin-top:6px">${s.offRoute ? '<span class="badge b-bad">OFF ROUTE</span>' : '<span class="badge b-ok">On route</span>'} ${Math.round(s.devM)} m from planned line · GPS ±${Math.round(s.acc || 0)} m${sim ? ' · <span class="badge b-info">simulation</span>' : ''}</div>`;
   });
-  TRK.route = r;                       // remember which route this track is compared with, even if you click another one later
+  TRK.route = r; TRK.wasOff = false;                        // remember which route this track is compared with
+  if (!map._trkDrag) { map._trkDrag = true; map.on('dragstart', () => { if (TRK && trkFollow) setFollow(false); }); }
+  setFollow(true);
   try {
-    await TRK.start();
-    $('#trkStart').disabled = true; $('#trkStop').disabled = false; $('#trkGpx').disabled = false;
-    $('#trkLive').textContent = 'Waiting for GPS signal…'; $('#trkResult').innerHTML = '';
+    if (sim) TRK.simulate(60); else await TRK.start();
+    trkButtons(true); $('#trkLive').textContent = sim ? 'Simulating a drive along the selected route…' : 'Waiting for GPS signal…'; $('#trkResult').innerHTML = '';
   } catch (e) { toast(e.message, true); TRK = null; }
 }
 
@@ -668,7 +691,7 @@ function downloadGpx() {
 async function stopTrack() {
   if (!TRK) return;
   const s = TRK.stop(), r = TRK.route, path = TRK.path();
-  $('#trkStart').disabled = false; $('#trkStop').disabled = true;
+  trkButtons(false); $('#trkGpx').disabled = false;          // GPX stays downloadable after stopping
   if (s.fixes < 2) { $('#trkResult').innerHTML = '<div class="warnbox">Not enough GPS points were recorded.</div>'; return; }
   const cm = tollClassMult(), legs = mult(), pt = tollOneWay(r.tollSegs, r.tollSupported);
   s.plannedToll = pt.known ? round2(pt.sum * cm * legs) : null;
