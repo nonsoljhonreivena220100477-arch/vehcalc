@@ -6,6 +6,7 @@ import { buildMatrix } from './modules/defaults.js';
 import * as Store from './modules/storage.js';
 import { getRoutes, geocode } from './modules/routing.js';
 import { Tracker, matchTrack } from './modules/livetrack.js';
+import { openNavigator, primeVoice } from './modules/navigator.js';
 
 let state = Store.load();
 let currentView = 'dashboard';
@@ -476,6 +477,7 @@ async function locate() {
 async function fetchRoutes() {
   if (!P.origin || !P.dest) await locate();
   if (!P.origin || !P.dest) return;
+  P.sel = -1;                                                  // nothing chosen yet, so the button must not say "Route 1 selected"
   syncRouteBtn(); openRoutes();
   $('#routes').innerHTML = 'Requesting routes…';
   try {
@@ -633,82 +635,22 @@ function settings() {
   };
 }
 
-/* ---------- Live trip navigation (full-screen map, GPS vs planned route) ---------- */
-let TRK = null, NAV = null;
-const NAV_PLAN = '#7aa7e8', NAV_DONE = '#0a4fc2', NAV_OFF = '#d93025';
-const navArrow = (deg, off) => { const c = off ? NAV_OFF : '#1a73e8'; return `<div style="width:40px;height:40px;transform:rotate(${deg || 0}deg);transition:transform .3s"><svg viewBox="0 0 34 34" width="40" height="40"><circle cx="17" cy="17" r="15" fill="${c}" fill-opacity=".2"/><path d="M17 4 L26 27 L17 22 L8 27 Z" fill="${c}" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg></div>`; };
-function closeNav() { if (NAV) { try { NAV.map.remove(); } catch { } NAV.el.remove(); NAV = null; } }
-function stopTrackSilently() { if (TRK) { try { TRK.stop(); } catch { } TRK = null; } closeNav(); }
-function setNavFollow(on) {
-  if (!NAV) return;
-  NAV.follow = on; $('#navRecenter').style.display = on ? 'none' : 'inline-block';
-  const last = TRK && TRK.fixes[TRK.fixes.length - 1];
-  if (on && last) NAV.map.setView([last.lat, last.lng], Math.max(NAV.map.getZoom(), 16), { animate: true });
-}
-function openNav(r, sim) {
-  closeNav();
-  const el = document.createElement('div');
-  el.id = 'navOv'; el.style.cssText = 'position:fixed;inset:0;z-index:9999;background:#111;display:flex;flex-direction:column;font-family:inherit';
-  el.innerHTML = `
-    <div style="background:#1a73e8;color:#fff;padding:calc(10px + env(safe-area-inset-top,0px)) 14px 10px;display:flex;justify-content:space-between;align-items:center;gap:10px">
-      <div style="min-width:0"><div style="font-size:12px;opacity:.85">${sim ? 'Simulated trip' : 'Trip in progress'}</div><b style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc($('#destination').value || 'Destination')}</b></div>
-      <button id="navClose" aria-label="End trip" style="background:rgba(255,255,255,.2);color:#fff;border:0;border-radius:8px;font-size:20px;padding:4px 12px;cursor:pointer">✕</button></div>
-    <div id="navMap" style="flex:1;min-height:0"></div>
-    <button id="navRecenter" style="display:none;position:absolute;right:14px;bottom:170px;z-index:10001;background:#fff;color:#1a73e8;border:0;border-radius:24px;padding:10px 16px;font-weight:600;box-shadow:0 2px 8px rgba(0,0,0,.35);cursor:pointer">⌖ Recenter</button>
-    <div style="background:#fff;color:#111;padding:12px 16px calc(12px + env(safe-area-inset-bottom,0px));box-shadow:0 -2px 10px rgba(0,0,0,.3)">
-      <div id="navStats" style="display:flex;gap:22px;flex-wrap:wrap;align-items:flex-end"><span>Acquiring GPS signal…</span></div>
-      <div id="navStatus" style="margin-top:6px;font-size:13px;color:#555"></div>
-      <div style="display:flex;gap:10px;margin-top:10px"><button id="navStop" style="flex:1;background:#d93025;color:#fff;border:0;border-radius:10px;padding:12px;font-size:16px;font-weight:600;cursor:pointer">End trip &amp; compare</button></div>
-    </div>`;
-  document.body.appendChild(el);
-  const m = L.map(el.querySelector('#navMap'), { zoomControl: false });
-  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(m);
-  L.polyline(r.geometry, { color: '#fff', weight: 12, opacity: 0.9 }).addTo(m);                 // planned route: white casing + blue line
-  const plan = L.polyline(r.geometry, { color: NAV_PLAN, weight: 8, opacity: 1 }).addTo(m);
-  const a = r.geometry[0], b = r.geometry[r.geometry.length - 1];
-  L.circleMarker(a, { radius: 8, color: '#fff', weight: 3, fillColor: '#188038', fillOpacity: 1 }).addTo(m).bindTooltip('Start');
-  L.circleMarker(b, { radius: 9, color: '#fff', weight: 3, fillColor: '#d93025', fillOpacity: 1 }).addTo(m).bindTooltip('Destination');
-  m.fitBounds(plan.getBounds(), { padding: [40, 40] });
-  NAV = { el, map: m, follow: true, first: true, line: null, dot: null, acc: null, sim };
-  m.on('dragstart', () => setNavFollow(false));
-  el.addEventListener('click', e => {
-    const id = e.target.closest('button')?.id;
-    if (id === 'navRecenter') setNavFollow(true);
-    if (id === 'navStop') finishTrip();
-    if (id === 'navClose' && confirm('End this trip and compare with the plan?')) finishTrip();
-  });
-  setTimeout(() => m.invalidateSize(), 50);
-}
-
-function navUpdate(s) {
-  if (!NAV || !TRK) return;
-  if (s.error) { $('#navStatus').textContent = s.error; return; }
-  if (s.done) return finishTrip();                          // simulation reached the destination
-  const m = NAV.map, ll = [s.last.lat, s.last.lng], off = s.offRoute;
-  const icon = L.divIcon({ className: '', html: navArrow(s.heading, off), iconSize: [40, 40], iconAnchor: [20, 20] });
-  if (NAV.dot) { NAV.dot.setLatLng(ll); NAV.dot.setIcon(icon); } else NAV.dot = L.marker(ll, { icon, zIndexOffset: 1000 }).addTo(m);
-  if (NAV.acc) { NAV.acc.setLatLng(ll); NAV.acc.setRadius(s.acc || 0); } else NAV.acc = L.circle(ll, { radius: s.acc || 0, color: '#1a73e8', weight: 1, fillOpacity: 0.1, interactive: false }).addTo(m);
-  NAV.line ? NAV.line.setLatLngs(TRK.path()) : (NAV.line = L.polyline(TRK.path(), { color: NAV_DONE, weight: 5, opacity: 0.95 }).addTo(m));
-  if (NAV.follow) m.setView(ll, NAV.first ? 17 : Math.max(m.getZoom(), 16), { animate: !NAV.first });
-  NAV.first = false;
-  if (off && !TRK.wasOff && navigator.vibrate) navigator.vibrate([300, 100, 300]);
-  TRK.wasOff = off;
-  const arrived = s.remainingKm < 0.1 && s.progressPct > 90;
-  $('#navStats').innerHTML = `<div><b style="font-size:34px">${Math.round(s.speedKmh || 0)}</b> <small>km/h</small></div>
-    <div><b style="font-size:20px">${num(s.remainingKm, 1)} km</b><br><small>${s.etaMin != null ? 'ETA ' + hm(s.etaMin) : 'to go'}</small></div>
-    <div><b style="font-size:20px">${num(s.actualKm, 1)} km</b><br><small>driven</small></div>`;
-  $('#navStatus').innerHTML = arrived ? '<b style="color:#188038">You have arrived.</b> Press End trip to compare.'
-    : off ? `<b style="color:${NAV_OFF}">Off route</b> · ${Math.round(s.devM)} m from the planned route`
-    : `On route · GPS ±${Math.round(s.acc || 0)} m`;
-}
+/* ---------- Live trip navigation (full-screen MapLibre view: heading-up, 3D tilt, turn-by-turn, voice) ---------- */
+let TRK = null, NAVC = null;
+function stopTrackSilently() { if (TRK) { try { TRK.stop(); } catch { } TRK = null; } if (NAVC) { NAVC.close(); NAVC = null; } }
 
 async function startTrack(sim = false) {
   const r = P.routes[P.sel];
   if (!r) return toast('Get route alternatives and select one first. That route is the plan to compare against.', true);
+  primeVoice();                                             // must run inside the tap, or phones block the voice
   stopTrackSilently();
-  TRK = new Tracker({ geometry: r.geometry, distanceKm: r.distanceKm, durationMin: r.durationMin }, navUpdate);
-  TRK.route = r; TRK.wasOff = false;
-  openNav(r, sim);
+  TRK = new Tracker({ geometry: r.geometry, distanceKm: r.distanceKm, durationMin: r.durationMin }, s => {
+    if (s.done) return finishTrip();                        // simulation reached the destination
+    if (NAVC) NAVC.update(s, TRK ? TRK.path() : []);
+  });
+  TRK.route = r;
+  try { NAVC = await openNavigator({ route: r, sim, destName: $('#destination').value || 'Destination', onExit: finishTrip }); }
+  catch (e) { toast(e.message, true); stopTrackSilently(); return; }
   try { sim ? TRK.simulate(60) : await TRK.start(); }
   catch (e) { toast(e.message, true); stopTrackSilently(); return; }
   const g = $('#trkGpx'); if (g) g.disabled = false;
@@ -725,7 +667,7 @@ function downloadGpx() {
 async function finishTrip() {
   if (!TRK) return;
   const s = TRK.stop(), r = TRK.route, path = TRK.path();
-  closeNav();                                                 // keep TRK so the GPX can still be downloaded
+  if (NAVC) { NAVC.close(); NAVC = null; }                    // keep TRK so the GPX can still be downloaded
   const res = $('#trkResult'); if (!res) return;
   res.scrollIntoView({ behavior: 'smooth', block: 'center' });
   if (s.fixes < 2) { res.innerHTML = '<div class="warnbox">Not enough GPS points were recorded.</div>'; return; }

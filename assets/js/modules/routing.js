@@ -27,7 +27,7 @@ const EXPRESSWAY_RE = /expressway|skyway|slex|nlex|sctex|tplex|cavitex|calax|nai
 export const isExpressway = (name, ref) => EXPRESSWAY_RE.test(`${name || ''}`) || EXPRESSWAY_RE.test(`${ref || ''}`.trim());
 
 const mapRoute = r => {
-  const steps = (r.legs || []).flatMap(l => l.steps || []).map(st => ({ name: st.name, ref: st.ref, destinations: st.destinations, exits: st.exits, mtype: st.maneuver && st.maneuver.type, mloc: st.maneuver && st.maneuver.location, dist: st.distance, intersections: (st.intersections || []).map(i => ({ loc: i.location, classes: i.classes })) }));
+  const steps = (r.legs || []).flatMap(l => l.steps || []).map(st => ({ name: st.name, ref: st.ref, destinations: st.destinations, exits: st.exits, mtype: st.maneuver && st.maneuver.type, mmod: st.maneuver && st.maneuver.modifier, mexit: st.maneuver && st.maneuver.exit, mloc: st.maneuver && st.maneuver.location, dist: st.distance, intersections: (st.intersections || []).map(i => ({ loc: i.location, classes: i.classes })) }));
   const distanceKm = Math.round(r.distance / 10) / 100;
   const expresswayKm = Math.round(steps.reduce((s, st) => s + (isExpressway(st.name, st.ref) ? (st.dist || 0) : 0), 0) / 100) / 10;
   return {
