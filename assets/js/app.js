@@ -289,15 +289,15 @@ function fares() {
 }
 
 /* ---------- Trip planner ---------- */
-let P = { origin: null, dest: null, routes: [], sel: 0, layers: [], markers: [], tollSegs: [] };
+let P = { origin: null, dest: null, routes: [], sel: 0, layers: [], markers: [], mk: {}, tollSegs: [] };
 function syncPackage() { const d = $('#days'); if (d) d.disabled = $('#package').value !== 'ALLOUT'; }
 function planner() {
-  P = { origin: null, dest: null, routes: [], sel: 0, layers: [], markers: [], tollSegs: [] };
+  P = { origin: null, dest: null, routes: [], sel: 0, layers: [], markers: [], mk: {}, tollSegs: [] };
   const s = state.settings, active = state.vehicles.filter(v => v.active);
   $('#view').innerHTML = `<h2>Trip Planner</h2>
   <div class="grid g2"><div>
     <div class="card"><h3>1. Trip details</h3><div class="form">
-      <label>Origin<input id="origin" placeholder="e.g. Biñan, Laguna"></label>
+      <label>Origin<input id="origin" value="Your location" placeholder="e.g. Biñan, Laguna"></label>
       <label>Destination<input id="destination" placeholder="e.g. NAIA Terminal 3"></label>
       <label>Vehicle<select id="vehicle">${active.map(v => `<option value="${v.id}">${esc(v.name)} (${v.capacity} seats)</option>`).join('')}</select></label>
       <label>Passengers<input id="pax" type="number" min="1" value="1"></label>
@@ -309,7 +309,7 @@ function planner() {
       <label>Waiting hours<input id="waitingHours" type="number" min="0" step="0.5" value="0"></label>
       <label>Destination rule<select id="destRule"><option value="">None</option>${state.fare.destinationRules.map(d => `<option value="${d.id}">${esc(d.name)} (${d.mode})</option>`).join('')}</select></label>
     </div>
-    <div class="row"><button class="btn sec" id="locate">Locate on map</button><button class="btn" id="getRoutes">Get route alternatives</button><button class="btn sec" id="viewRoutes" hidden>View route alternatives</button></div>
+    <div class="row"><button class="btn sec" id="myLoc">📍 Use my location</button><button class="btn sec" id="locate">Locate on map</button><button class="btn" id="getRoutes">Get route alternatives</button><button class="btn sec" id="viewRoutes" hidden>View route alternatives</button></div>
     <p class="note">Click the map to set the origin, then the destination. Place search uses OpenStreetMap Nominatim (low-volume use only).</p></div>
     <div class="card"><h3>2. Costs &amp; pricing</h3><div class="form">
       <label>Fuel price / liter<input id="fuelPrice" type="number" min="0" step="0.01" value="${s.fuelPrice}"></label>
@@ -351,12 +351,14 @@ function planner() {
     <div class="modal-foot"><button type="button" class="btn" data-close>Done</button></div>
   </dialog>`;
   initMap();
+  useMyLocation(true);                                         // origin starts as "Your location" (GPS)
   $('#view').oninput = e => { if (e.target.id === 'cw') updateRoutesTable(); };
   $('#view').onclick = async e => {
     if (e.target.tagName === 'DIALOG') return e.target.close();   // click on the backdrop
     const b = e.target.closest('button'); if (!b) return;
     if (b.dataset.close !== undefined) return b.closest('dialog')?.close();
     if (b.id === 'viewRoutes') return openRoutes();
+    if (b.id === 'myLoc') { $('#origin').value = MY_LOC; await useMyLocation(); }
     if (b.id === 'locate') await locate();
     if (b.id === 'getRoutes') await fetchRoutes();
     if (b.id === 'calc') calculate();
@@ -453,7 +455,7 @@ function initMap() {
   map = L.map('map').setView([14.3, 121.08], 10);
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' }).addTo(map);
   map.on('click', e => {
-    if (!P.origin) setPoint('origin', e.latlng, 'Pinned origin');
+    if (!P.origin) { if (isMyLoc($('#origin').value)) $('#origin').value = ''; setPoint('origin', e.latlng, 'Pinned origin'); }
     else setPoint('dest', e.latlng, 'Pinned destination');
   });
 }
@@ -461,18 +463,46 @@ function setPoint(which, ll, label) {
   P[which] = { lat: ll.lat, lng: ll.lng };
   const id = which === 'origin' ? 'origin' : 'destination';
   if (!$('#' + id).value) $('#' + id).value = label;
-  P.markers.push(L.marker(ll).addTo(map).bindPopup(which === 'origin' ? 'Origin' : 'Destination'));
+  if (P.mk[which]) P.mk[which].remove();                       // replace the old pin instead of stacking pins
+  const mk = L.marker(ll).addTo(map).bindPopup(which === 'origin' ? 'Origin' : 'Destination');
+  P.mk[which] = mk; P.markers.push(mk);
 }
-function clearMarkers() { P.markers.forEach(m => m.remove()); P.markers = []; }
+function clearMarkers() { P.markers.forEach(m => m.remove()); P.markers = []; P.mk = {}; }
+
+/* "Your location" origin (browser GPS; needs HTTPS or localhost) */
+const MY_LOC = 'Your location';
+const isMyLoc = v => /^\s*(your|my|current)\s+location\s*$/i.test(v || '');
+function getMyLocation() {
+  return new Promise((res, rej) => {
+    if (!navigator.geolocation) return rej(new Error('This device/browser has no location support. Type the origin instead.'));
+    navigator.geolocation.getCurrentPosition(
+      p => res({ lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy }),
+      e => rej(new Error(e.code === 1 ? 'Location permission is blocked. Allow it in the browser settings, or type the origin.' : e.code === 3 ? 'Getting your location timed out.' : 'Could not get your location.')),
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 });
+  });
+}
+async function useMyLocation(auto = false) {
+  try {
+    const me = await getMyLocation(), el = $('#origin');
+    if (!el || !map) return;                                   // left the planner while waiting
+    if (auto && !isMyLoc(el.value)) return;                    // user typed/loaded another origin meanwhile
+    setPoint('origin', me, MY_LOC);
+    if (P.dest) map.fitBounds([[me.lat, me.lng], [P.dest.lat, P.dest.lng]], { padding: [40, 40] });
+    else map.setView([me.lat, me.lng], 14);
+  } catch (e) {
+    if (!auto) toast(e.message, true);                         // on auto, stay quiet: the field stays editable
+    else if ($('#origin') && isMyLoc($('#origin').value)) $('#origin').value = '';
+  }
+}
 async function locate() {
   try {
     clearMarkers(); P.origin = P.dest = null;
     const o = $('#origin').value.trim(), d = $('#destination').value.trim();
     if (!o || !d) return toast('Enter both origin and destination.', true);
-    const [a, b] = [await geocode(o, state.settings.nominatimUrl), await geocode(d, state.settings.nominatimUrl)];
+    const a = isMyLoc(o) ? await getMyLocation() : await geocode(o, state.settings.nominatimUrl), b = await geocode(d, state.settings.nominatimUrl);
     setPoint('origin', a, o); setPoint('dest', b, d);
     map.fitBounds([[a.lat, a.lng], [b.lat, b.lng]], { padding: [40, 40] });
-  } catch (e) { toast('Place search failed: ' + e.message, true); }
+  } catch (e) { toast((isMyLoc($('#origin')?.value) ? '' : 'Place search failed: ') + e.message, true); }
 }
 async function fetchRoutes() {
   if (!P.origin || !P.dest) await locate();
